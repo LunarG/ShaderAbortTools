@@ -1,0 +1,16 @@
+#version 450
+#extension GL_EXT_debug_printf : require
+// The shader for printf.c. Nothing here knows about shader_printf: it is plain debugPrintfEXT.
+layout(local_size_x = 4) in;
+layout(push_constant) uniform PushConstants {
+    float scale;
+} pc;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    float value = float(id) * pc.scale;
+    debugPrintfEXT("invocation %u: value = %.2f", id, value);
+    if (id == 0) {
+        debugPrintfEXT("vector %v3f, hex 0x%08x, signed %d", vec3(1.0, 2.5, -3.0), 0xCAFEu, -42);
+    }
+}
