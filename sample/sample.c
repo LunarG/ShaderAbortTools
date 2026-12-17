@@ -32,6 +32,7 @@ static const SampleInfo kSamples[] = {
     {"large", "4096 invocations abort, more messages than the sample reads, so VK_INCOMPLETE"},
 };
 static const size_t kSampleCount = sizeof(kSamples) / sizeof(kSamples[0]);
+static const char* const kUsageNote = "The samples abort a shader on purpose, which loses the VkDevice.";
 
 // Callback for shader_abort_for_each_message()
 static void custom_callback(const char* pText, void* pUserData) {
@@ -294,13 +295,13 @@ static int run_sample(const Options* pOptions, const uint32_t* pCode, size_t cod
 
 int main(int argc, char** argv) {
     Options options;
-    if (!parse_options(argc, argv, kSamples, kSampleCount, &options)) {
-        print_usage(argv[0], kSamples, kSampleCount);
+    if (!parse_options(argc, argv, kSamples, kSampleCount, kUsageNote, &options)) {
+        print_usage(argv[0], kSamples, kSampleCount, kUsageNote);
         return 1;
     }
 
     size_t code_size = 0;
-    uint32_t* pCode = load_spirv(&options, &code_size);
+    uint32_t* pCode = load_spirv(&options, "samples", &code_size);
 
     const int exit_code = run_sample(&options, pCode, code_size);
     free(pCode);

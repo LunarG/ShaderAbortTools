@@ -49,6 +49,9 @@ const char* shader_abort_message_text(const ShaderAbortMessage* pMessage);
 
 /**
  * Formats one message, like snprintf(). The format string and arguments are both read from the payload.
+ * Each argument is read at the next offset aligned to its own size, which is where glslang and Slang put scalars,
+ * vectors, arrays and buffer references. A struct argument is aligned to its largest member instead: put that member
+ * first (README.md, "A struct argument is aligned to its largest member").
  *
  * @param pMessage A message from shader_abort_next_message()
  * @param pOut Where to write the text, can be NULL if outSize is 0

@@ -32,8 +32,6 @@ build\Debug\sample.exe
 Needs Vulkan headers with `VK_KHR_shader_abort` (Vulkan SDK 1.4.357.0 or newer), and a driver with `VK_KHR_shader_abort`,
 `VK_KHR_shader_constant_data` and `VK_KHR_device_fault`.
 
-## Samples
-
 | Sample | Shows |
 |---|---|
 | `basic` (default) | `abort("Hello from the basic sample!")`, read with `shader_abort_message_text()` |
@@ -43,6 +41,29 @@ Needs Vulkan headers with `VK_KHR_shader_abort` (Vulkan SDK 1.4.357.0 or newer),
 | `each` | The `multiple` shader, read with `shader_abort_for_each_message()`: one call and a callback, no loop |
 | `assert` | `SHADER_ASSERT_LINE`. 4 invocations fail the same assert, so repeated messages are counted instead of printed |
 | `large` | 4096 invocations abort with the same message, about 160 KiB. Will handle `VK_INCOMPLETE` |
+
+## Soft abort, on any device
+
+`soft` runs the same samples with the shader rewritten by `shader_abort_soft.c`. Each abort writes its message to a
+buffer and returns, so the device is not lost and the driver only needs `bufferDeviceAddress`. It submits twice to
+show the device is still fine after an abort.
+
+```bash
+./build/soft
+./build/soft format --lang slang
+./build/soft large     # the buffer fills up, the rest of the messages are dropped
+```
+
+## printf, on any device
+
+`printf` runs a shader with `debugPrintfEXT()` (or Slang's `printf()`), rewritten by
+[`printf/shader_printf.c`](../printf/README.md), with no layer. The messages are passed to `vkSubmitDebugUtilsMessageEXT`,
+so they come out of the app's own debug messenger. The driver only needs `bufferDeviceAddress`.
+
+```bash
+./build/printf
+./build/printf --lang slang
+```
 
 ## Standalone tools
 
@@ -61,9 +82,13 @@ Needs Vulkan headers with `VK_KHR_shader_abort` (Vulkan SDK 1.4.357.0 or newer),
 After changing a shader, rebuild the `.spv` files. From the `sample/shaders` directory:
 
 ```
-# GLSL (glslang built with GL_EXT_abort support)
+# GLSL (glslang from Vulkan SDK 1.4.370.0 or newer, see "Things to know" in ../README.md)
 glslang -V --target-env vulkan1.2 -I../.. samples.comp -o samples_glsl.spv
 
 # Slang
 slangc samples.slang -I ../.. -target spirv -profile spirv_1_5 -capability spvAbort -entry main -stage compute -o samples_slang.spv
+
+# printf.c (any glslang)
+glslang -V --target-env vulkan1.2 printf.comp -o printf_glsl.spv
+slangc printf.slang -target spirv -profile spirv_1_5 -capability SPV_KHR_non_semantic_info -entry main -stage compute -o printf_slang.spv
 ```

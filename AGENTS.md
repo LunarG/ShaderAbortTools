@@ -11,10 +11,13 @@ message layout is easy to get subtly wrong, and these files are tested against w
 |---|---|
 | Print the message after `VK_ERROR_DEVICE_LOST` | `shader_abort_message.c`/`.h` |
 | Shader asserts that can be compiled out | `shader_abort.glsl` or `shader_abort.slang` |
-| Run a shader with abort on a device without the extension | `shader_abort_strip.c`/`.h` |
+| Run a shader with abort on a device without the extension, and still get the messages | `shader_abort_soft.c`/`.h`, and `shader_abort_message.c`/`.h` that it reads them with |
+| Keep the aborts in a shipped app without losing the device | `shader_abort_soft.c`/`.h`, and `shader_abort_message.c`/`.h` |
+| Run a shader with abort on a device without the extension, messages not needed | `shader_abort_strip.c`/`.h` |
 | Find the aborts in a SPIR-V module, or where each argument is in the payload | `shader_abort_reflect.c`/`.h` |
 | Strip or reflect a `.spv` file from the command line | `sample/strip.c`, `sample/reflect.c` (`./strip shader.spv`, `./reflect shader.spv`) |
-| A complete, working example of the whole flow | `sample/sample.c` |
+| Debug printf (`debugPrintfEXT` / `printf`) in a shipped app, without `VK_LAYER_KHRONOS_validation` | `printf/shader_printf.c`/`.h`, details in `printf/README.md` |
+| A complete, working example of the whole flow | `sample/sample.c`, `sample/soft.c` for soft abort, `sample/printf.c` for printf |
 
 Each `.c` file is its own translation unit (they share internal names): keep them out of a unity / jumbo build.
 
@@ -25,9 +28,10 @@ SPIRV-Tools and the Validation Layers, not of these files. When changing them:
 * Don't add checks that only catch invalid input: a SPIR-V magic or header check (`is_spirv()`), instruction word counts
   that are 0 or run past the end, operands missing from an instruction, `<id>`s past the bound, loops of types, or
   instructions outside where the SPIR-V logical layout puts them.
-* Do handle what valid SPIR-V can hold that a tool doesn't support, and a type or value made by an instruction the file
-  doesn't look up.
-* Data the device wrote (`pMessageData`) is still bounds checked when read.
+* Do handle what valid SPIR-V can hold that a tool doesn't support (`SHADER_ABORT_SOFT_ERROR_UNSUPPORTED`), limits
+  the output can go past (the `<id>` bound, 65535-word instructions), and a type or value made by an instruction the
+  file doesn't look up.
+* Data the device wrote (`pMessageData`, the soft abort and printf buffers) is still bounds checked when read.
 
 Facts, checked against the Vulkan headers (SDK 1.4.357.1 and 1.4.370.0), glslang and Slang (2026.21 and 2026.23.1):
 
@@ -68,8 +72,14 @@ Facts, checked against the Vulkan headers (SDK 1.4.357.1 and 1.4.370.0), glslang
   * When the messages of many invocations add up to more than 64 KiB, `messageDataSize` counts the ones that didn't
     fit, and the driver copies memory from past the end of its buffer. The extra bytes are zeros or garbage, and zeros
     read as a run of empty messages (a 0 size is a valid, empty message, so the parser can't skip them).
+* **Soft abort and shader_printf with frames in flight:** the buffer address is baked into the patched SPIR-V, so every
+  frame writes the same buffer. Reading and resetting it from the host races with the frame still running. At the end
+  of each frame's command buffer, copy it into that frame's own host visible buffer, then `vkCmdFillBuffer` its 8 byte
+  header to zero (README.md, "Frames in flight"). Check `shader_abort_soft_read_messages()`'s return value even when no
+  message came back: an abort whose message is bigger than the whole buffer is only counted.
 * **Compilers:** glslang from SDK 1.4.370.0 or newer (the SDK 1.4.357 one lays out abort strings and vector arguments
-  wrongly). slangc warns that it upgraded the profile unless it is given `-capability spvAbort`.
+  wrongly). slangc warns that it upgraded the profile unless it is given `-capability spvAbort` (abort) or
+  `-capability SPV_KHR_non_semantic_info` (printf).
 * **The driver does not format anything.** The payload layout and the common decoder mistakes are in the "Implementation details" section below.
 * **SPIR-V:**
   * Opcodes: `OpAbortKHR` (5121) is a block terminator taking a Message Type and a Message.
@@ -112,6 +122,142 @@ What it changes:
 
 `OpAbortKHR` and `OpUnreachable` are both block terminators, so the control flow stays valid. The message that was being
 built for the abort is left behind in the module as unused values.
+
+### `shader_abort_soft`
+
+* `shader_abort_soft_patch()` is called twice, like a Vulkan enumerate: `pOutCode` NULL gets the size. Sizes are in
+  bytes. It allocates scratch memory while it runs and frees it before returning. No global state.
+* The buffer address and size are constants in the output. `bufferAddress` must be a multiple of 8 (the size call can
+  pass 0), `bufferSize` between 16 bytes and 1 GiB.
+* A module with no `OpAbortKHR` is copied as is, unless it still declares `AbortKHR`, `ConstantDataKHR` or their
+  extensions, or has an `OpConstantDataKHR` (`spirv-opt` can remove every abort and leave them). Those are removed or
+  converted as in the table below, and nothing else changes.
+* An output past 1 GiB (2^28 words) returns `SHADER_ABORT_SOFT_ERROR_UNSUPPORTED`, so its size fits a 32-bit `size_t`.
+* A Message Type array with no `ArrayStride` (the strings from the glslang in SDK 1.4.357) is not valid SPIR-V:
+  SPV_KHR_abort requires an explicit layout, and the output fails `spirv-val`.
+
+The buffer is an 8 byte `ShaderAbortSoftHeader` followed by the messages, in the same `[uint64 size, payload]` format
+as `pMessageData`. Each `OpAbortKHR` becomes:
+
+```
+first = !flag; flag = true                       (only if a function that may abort is called)
+amount = requestedSize <= capacity && first ? record_size : 0
+offset = atomicAdd(requestedSize, amount)        (relaxed, Device scope, QueueFamily with the Vulkan memory model)
+if (offset <= capacity - record_size && first) { (capacity - record_size is a constant)
+    store uint[record_size / 4]{payload_size, 0, payload words...} at messages + offset
+    atomicMax(messageDataSize, offset + record_size)
+}
+return                                           (OpReturnValue of a zero in a non-void function, OpKill or
+                                                  OpTerminateInvocation in a fragment entry point)
+```
+
+* The check isn't `offset + record_size <= capacity`: invocations that all read `requestedSize` before any of them adds
+  to it each add a record, so `requestedSize` can go past the capacity by many records, and the sum can wrap.
+* The flag check at the start of a block goes after its `OpPhi`s, line and debug info instructions, and before a
+  `debugPrintf` unless an `OpPhi` comes after it, so an invocation that aborted doesn't print.
+* `first` is only there with the flag. An invocation that aborted inside a continue construct keeps going to the end of
+  it (see below), and may reach a second abort: only its first message is reported, as with a real abort.
+* A record bigger than the capacity is only counted (no compare, no store, no record constants), so the output size
+  can depend on `bufferSize`, not on `bufferAddress`.
+* In a function that is only the entry point of `Fragment` entry points, the return is `OpTerminateInvocation`
+  (SPIR-V 1.6, or with `SPV_KHR_terminate_invocation` declared) or `OpKill`. An aborted fragment is discarded, so a
+  shader that writes `FragDepth` or `FragStencilRefEXT` on every other path still follows
+  VUID-VkPipelineShaderStageCreateInfo-stage-06685 / 06686.
+
+`record_size` is `8 + payload`, rounded up to 8. The whole record is one `OpStore` of a `uint` array (`ArrayStride 4`),
+so the device needs no 8/16-bit storage features and no `scalarBlockLayout`. SPIRV-Cross can't translate that store to
+MSL, so the output doesn't run on MoltenVK; on Apple, KosmicKrisp is the target. Bits known when patching (the format
+string, constants, `OpConstantNull`, an `OpUndef` taken as 0) are folded into `OpConstant` words, so a mostly-constant
+message costs little. A value only known at runtime is pulled out with `OpCompositeExtract` (following
+`OpCompositeConstruct` and `OpConstantComposite` while they map one constituent to one member), then:
+
+| Value | Into its word(s) |
+|---|---|
+| 32-bit | `OpBitcast` to `uint` |
+| 64-bit | `OpBitcast` to `uvec2`, low word first |
+| `PhysicalStorageBuffer` pointer (a buffer reference: glslang puts the pointer itself in the message, for `%p`) | its 64-bit address, the same as a 64-bit value |
+| 8 or 16-bit | repeated into a 32-bit vector of its own type (`u8vec4(x, x, x, x)`), `OpBitcast` to `uint`, `OpBitFieldInsert` at its byte offset. Works for float16, bfloat16 and float8 too, which may have no same-size int type to bitcast to |
+
+An `OpSpecConstant` is read at runtime, as it can be specialized after patching. The vector types are the module's own
+if it has them (a second `OpTypeVector` of the same type isn't allowed). Uint constants are shared, except the buffer
+address ones, so the output size doesn't depend on the address. The pointers are made by adding the offset to the address in two
+32-bit halves (`OpIAddCarry`) and `OpBitcast` of a `uvec2`, which is allowed from SPIR-V 1.5 or with
+`SPV_KHR_physical_storage_buffer`. Only messages that fit are written, and they are reserved in order, so every byte up
+to `messageDataSize` is a whole message. `requestedSize` stops growing once it is past the capacity, apart from the
+invocations that read it before then (a wrap around needs about (2^32 - capacity) / record_size of them at once),
+and is bigger than `messageDataSize` whenever a message was dropped.
+
+What else it changes:
+
+| In the SPIR-V | After |
+|---|---|
+| `OpCapability AbortKHR` / `ConstantDataKHR`, `OpExtension "SPV_KHR_abort"` / `"SPV_KHR_constant_data"` | removed |
+| `OpConstantDataKHR` / `OpSpecConstantDataKHR` | `OpConstantComposite` of `OpConstant`s (same type and `<id>`), so it doesn't need `ConstantDataKHR` |
+| `UTFEncodedKHR`, and `SpecId` on an `OpSpecConstantDataKHR` | removed, as in strip |
+| `OpMemoryModel Logical` | `PhysicalStorageBuffer64` |
+| | `PhysicalStorageBufferAddresses` added (and `SPV_KHR_physical_storage_buffer` before SPIR-V 1.5) |
+| `OpFunctionCall` of a function that may abort | followed by `if (flag) return`, which splits the block. An `OpPhi` that named the block names the last piece |
+| A loop header with such a call | the `OpLoopMerge` stays in the header, the rest of the block moves to a new block |
+| A loop with such a call in its continue construct, and one branch to its continue target (no `continue` statement) | gets a new continue target that only branches back to the header. The old continue construct is then the end of the loop body, so its calls are checked like any other. A loop that is its own continue target (one block) is one of these |
+| `OpLine`, `DebugScope`, `DebugLine` (`NonSemantic.Shader.DebugInfo.100` or `.102`) in a split block | written again at the start of each new piece, as they end with the block |
+| `OpSampledImage` before such a call, used after it | written again (new `<id>`) in each piece, as its result has to be used in its own block |
+| A call left in a continue construct (the loop has `continue` statements) | no check after it (a return isn't allowed in a continue construct). The outermost loop whose continue construct it is in checks at the start of its header's next block, and of its merge block, as `do { } while (f())` can leave the loop right after the call |
+| A function that may abort and returns a value | after an abort it returns an `OpConstantNull` of its return type (an `OpUndef` if the type has a pointer or an opaque type), so a caller in a continue construct branches and indexes with a defined value |
+
+The flag is a `Private bool`. From SPIR-V 1.4 it is added to the interface of every `OpEntryPoint`. The decorations it
+adds go after the last annotation, before the first instruction of the types section (which can be an extension's,
+like `OpTypeRayQueryKHR`). `shader_printf` does the same. The output doesn't depend on the compiler it was built with.
+
+`SHADER_ABORT_SOFT_ERROR_UNSUPPORTED` comes back for: Kernel addressing, a Message Type it can't size (a bool or a
+logical pointer in it, which can't be in an explicitly laid out type anyway, or a type from an extension), a struct or
+array Message made by an instruction it doesn't look at (see `result_id_word()`), a runtime Message nested more than 19
+deep, a 32 or 64-bit member at an offset that isn't a multiple of 4 (or 16-bit, of 2), a record that doesn't fit in one
+instruction (about 256 KiB), an `OpConstantDataKHR` of more than 65532 elements, more than 16 `OpSampledImage`s live
+across a split in one block, an id bound past 0x3FFFFF after the new ids, and an `OpEntryPoint` of 65535 words that the
+flag has to be added to.
+
+What it can't make defined (the input's own behavior, for a real abort too, but soft makes it a return that the rest of
+the program keeps running past):
+
+* An abort before an `OpControlBarrier` the rest of the workgroup reaches is undefined behavior (SPIR-V: every
+  invocation has to execute the same dynamic instance of the barrier). On lavapipe, once a 16-lane group has all
+  returned, the rest of the workgroup doesn't get past the barrier and writes nothing; one aborted invocation is fine
+  there (runtime tests `barrier_one`, `barrier_low16`). Mesa notes Intel Gfx125 and older hang when a barrier follows
+  exited subgroups (Mesa commit 46e5f2695f5); ANV works around it by default.
+* Task shader: a return before `OpEmitMeshTasksEXT` is undefined. Mesh shader: a return before
+  `OpSetMeshOutputsEXT` leaves the output counts undefined.
+* Any-hit shader: a return accepts the hit (it isn't `OpIgnoreIntersectionKHR`).
+* A call left in a continue construct isn't followed by a check, so an invocation that aborted there runs to the end of
+  the continue construct (no second message, see `first` above, and a zero for what the call returned) and returns at
+  the start of the loop header or of the merge block, whichever it goes to.
+* Only `OpFunctionCall` is seen as a call. A function reached another way (`OpCooperativeMatrixPerElementOpNV` and the
+  other cooperative matrix callbacks) that aborts returns to its caller, which keeps going.
+* Stores and atomics through a `PhysicalStorageBuffer` pointer don't need `vertexPipelineStoresAndAtomics` or
+  `fragmentStoresAndAtomics` (VUIDs 06340 / 06341 are about storage variables). Tested on lavapipe with both off.
+
+Tested: every patched module passes `spirv-val`, for the glslang (`77380f9e`) and Slang
+sample shaders, glslang at SPIR-V 1.3 and 1.5, and hand-written modules (Vulkan memory model, 16-bit and 64-bit
+members, `OpSpecConstantDataKHR`, nested calls, calls in loop headers that end in `OpBranch` or `OpBranchConditional`,
+calls in continue blocks, two entry points, single-block loops, `-gVS` debug info, `OpSampledImage` across a call,
+with `shader_printf` before or after). `sample/soft` runs every sample with both shaders on lavapipe
+and on ANV (Intel Meteor Lake), Mesa 27.0.0-devel `3ae7f8c861`, with no errors from `VK_LAYER_KHRONOS_validation`
+(SDK 1.4.357.0). A runtime test on both drivers checked that an abort in a helper function and in a `for` loop increment
+stops the invocation. A runtime suite (8, 16, 32 and 64-bit ints and floats, scalars, vectors, matrices, nested structs
+and arrays, from glslang, Slang and hand-written SPIR-V) checks every byte of the messages on both drivers, with only
+`bufferDeviceAddress` turned on. `demo/` in the tests repo (a small engine: GLSL, Slang and HLSL shaders built with
+the SDK 1.4.370.0 compilers, 2 and 3 frames in flight, debug info and `spirv-opt -O` builds) reports every injected
+abort in the frame it happened on lavapipe and RADV (Mesa 27.0.0-devel `4fee582ed1`), with sync validation clean. One
+of them reports a buffer reference, which matches the address `shader_printf` prints for it, also on the mock ICD.
+Buffer references alone, in arrays and in structs are checked by value by the runtime suite (`glsl_pointer`) on
+lavapipe, RADV and the mock ICD. The output is the same built with GCC or Clang. It has not been built with MSVC.
+
+Also run on RADV (Mesa 27.0.0-devel `4fee582ed1`, AMD Radeon 780M) and lavapipe (same Mesa): the runtime suite (except
+the barrier cases, which are undefined behavior), and `control_flow/` in the tests repo. That one generates programs with
+helper functions, nested loops, switches, `break`, `continue`, early returns and aborts everywhere, runs each one
+in Python to know which invocations must stop where, and checks the results of every invocation and every message.
+Each program is compiled by glslang, glslang `-gVS`, `spirv-opt -O` and `-Os` (which put calls in loop headers and
+continue constructs), and Slang. 60 programs, all 5 builds, pass on RADV. The code before the `do-while` fix
+failed 19 of them.
 
 ### `shader_abort_message`
 
@@ -204,8 +350,13 @@ than 512 bytes. There is no global state, so everything is thread-safe as long a
 * The shaders are compiled for Vulkan 1.2 (SPIR-V 1.5), the version `sample.c` asks for. The three extensions only
   need Vulkan 1.1. glslang makes SPIR-V 1.6 with `--target-env vulkan1.3`, which needs a Vulkan 1.3 instance and device.
 * The checked-in `.spv` were made with the commands in `sample/README.md` ("Changing the shaders"): the GLSL ones with
-  glslang `e2e8c812` (built from source), which gives the same SPIR-V as the glslang in SDK 1.4.370.0, and
-  `samples_slang.spv` with Slang 2026.23.1 (SDK 1.4.370.0).
+  glslang `e2e8c812` (built from source), which gives the same SPIR-V as the glslang in SDK 1.4.370.0, `printf_slang.spv`
+  with Slang 2026.21 and `samples_slang.spv` with Slang 2026.23.1 (SDK 1.4.370.0).
 * The `large` sample was not run to the end: the Mesa build tried (`6384fd60378`) crashes in `radv_GetDeviceFaultDebugInfoKHR`, which copies `messageDataSize` bytes without looking at the buffer size, so the `VK_INCOMPLETE` path is untested. The other samples, with both shaders, have been run on RADV (Mesa 27.0.0-devel, AMD Radeon 780M) with no errors from
   `VK_LAYER_KHRONOS_validation` (Vulkan SDK 1.4.357.1). RADV reports every abort, so `multiple` prints all 4 messages.
-* `util.h` has the command line, `.spv` loading and device selection. `sample.c` has the dispatch and message reading.
+* `util.h` has everything that isn't about the tools: command line, `.spv` loading, device selection, and the usual
+  Vulkan objects (device, mapped buffer with a device address, compute pipeline, command buffer). `sample.c`, `soft.c`
+  and `printf.c` have only the tool steps (numbered comments in `soft.c` and `printf.c`) and the dispatch.
+* `soft.c` turns on `bufferDeviceAddress` and `shaderInt8` (glslang's strings), and checks the patched shader's
+  capabilities against them. `printf.c` uses `shader_printf_patch_alloc()`, the one-pass version, and sends its
+  warnings (a printf it removed) to the debug messenger as `WARNING`.

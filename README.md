@@ -7,7 +7,9 @@
 
 Small, "copy-into-your-project" style C helpers for working with `VK_KHR_shader_abort` (`SPV_KHR_abort`).
 
-All code is plain C99 with no dependencies other than the C library and the headers can be included from C++
+All code is plain C99 with no dependencies other than the C library and the headers can be included from C++.
+Each `.c` file is its own translation unit: they use the same internal names, so keep them out of a unity (jumbo) build
+(in CMake, `set_source_files_properties(... PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)`).
 
 The goal of this repo is to provide the small amount of tooling that every developer will need to prevent everyone from trying to write (or vibe) it themselves.
 
@@ -19,8 +21,10 @@ Here are the various tools:
 |---|---|
 | [`shader_abort_strip.c`](#stripping-abort-from-a-shader) | Remove `OpAbortKHR` from a SPIR-V module, so a shader that uses abort still loads on a driver that doesn't support it |
 | [`shader_abort_message.c`](#reading-the-abort-messages) | Handle all the boilerplate code to read the messages from `VK_KHR_device_fault` |
+| [`shader_abort_soft.c`](#soft-abort-get-the-messages-without-losing-the-device) | Turn every `OpAbortKHR` into a write to your own buffer and a return, so the messages still come back but the device is not lost, and the driver doesn't need `VK_KHR_shader_abort`. Reads the messages with `shader_abort_message.c` |
 | [`shader_abort_reflect.c`](#reflecting-the-aborts-in-a-shader) | List every `OpAbortKHR` and show the offset and information of the payload |
 | [`shader_abort.glsl`/`.slang`](#shader-helpers-shader_assert) | `SHADER_ASSERT(...)` macros for GLSL and Slang that can be compiled out |
+| [`printf/shader_printf.c`](printf/README.md) | `debugPrintfEXT()` / `printf()` in your shaders without the Validation Layers: rewrites the SPIR-V so each printf writes to your buffer and the shader keeps going, then hands you the formatted messages |
 | [`sample/`](sample/README.md) | A small program with GLSL and Slang samples to run on your own GPU, and see how it all fits together |
 
 ---
@@ -58,7 +62,7 @@ if (need_strip) {
 }
 ```
 
-**Note:** glslang's format strings are 8-bit int arrays, so its shaders declare `Int8`. Stripping turns those into 32-bit arrays and drops `Int8` unless something else in the shader uses an 8-bit int (an `%hhu` argument). If it is still there, run `spirv-opt --eliminate-dead-code-aggressive` on the stripped shader, then strip it again. Slang shaders don't have this problem.
+**Note:** glslang's format strings are 8-bit int arrays, so its shaders declare `Int8`. Stripping turns each string into an `OpConstantNull` of the same type, so `Int8` stays and a stripped glslang shader still needs `shaderInt8`. `spirv-opt --eliminate-dead-code-aggressive --trim-capabilities` doesn't remove it either (SPIRV-Tools v2026.5). Slang stores its strings as `uint` arrays, so this only comes up with 8-bit arguments.
 
 ---
 
@@ -92,6 +96,8 @@ vkGetDeviceFaultDebugInfoKHR(device, &debug_info);  // 1st call, pMessageData is
 if (abort_info.messageDataSize > 0) {
     abort_info.pMessageData = malloc(abort_info.messageDataSize);
     vkGetDeviceFaultDebugInfoKHR(device, &debug_info);  // 2nd call, gets the data
+    // It can return VK_INCOMPLETE, which isn't an error: only whole messages were written, and messageDataSize is now
+    // the bytes written, which is what to parse
 
     // ... use one of the examples below ...
 
@@ -144,6 +150,143 @@ free(pText);
 ```
 
 See [Appendix: format specifiers](#appendix-format-specifiers) for what a message can contain.
+
+---
+
+# Soft abort: get the messages without losing the device
+
+[shader_abort_soft.h](shader_abort_soft.h) rewrites every `OpAbortKHR` in a shader so that, instead of losing the
+device, the abort writes its message into a buffer you own and the invocation returns. It is for
+
+1. devices without `VK_KHR_shader_abort`, where stripping would throw the messages away
+2. shipping with the aborts left in, without a device lost when one is hit
+
+The shaders keep using `abort()` / `abortEXT()` / `SHADER_ASSERT`, and the messages are read with the same
+[`shader_abort_message.h`](#reading-the-abort-messages) code. The device only needs `bufferDeviceAddress`.
+
+```c
+// Once: a buffer for the messages, kept as long as the VkDevice
+//   usage  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT (it isn't bound to a descriptor)
+//   memory host visible, allocated with VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, mapped to pMapped
+//   With more than one frame in flight, see "Frames in flight" below instead
+shader_abort_soft_reset(pMapped);
+VkDeviceAddress address = vkGetBufferDeviceAddress(device, &address_info);
+
+// Every shader, before vkCreateShaderModule(). Called twice, the first call gets the size.
+size_t patched_size = 0;
+uint32_t* pPatched = NULL;
+if (shader_abort_soft_patch(module_ci.pCode, module_ci.codeSize, address, buffer_size, NULL, &patched_size) ==
+    SHADER_ABORT_SOFT_SUCCESS) {
+    pPatched = (uint32_t*)malloc(patched_size);
+    if (pPatched != NULL &&
+        shader_abort_soft_patch(module_ci.pCode, module_ci.codeSize, address, buffer_size, pPatched, &patched_size) ==
+            SHADER_ABORT_SOFT_SUCCESS) {
+        module_ci.pCode = pPatched;
+        module_ci.codeSize = patched_size;
+    }
+}
+// If it failed (the ShaderAbortSoftResult says why), the module still has its aborts: strip them, or report it
+vkCreateShaderModule(device, &module_ci, NULL, &shader_module);
+free(pPatched);
+```
+
+When the GPU work is done, `shader_abort_soft_read_messages()` formats each message with
+[`shader_abort_message.c`](#reading-the-abort-messages) and hands it to your callback, the same as
+`shader_abort_for_each_message()` does with the messages from `vkGetDeviceFaultDebugInfoKHR`. The command buffer needs a
+barrier from `VK_ACCESS_SHADER_WRITE_BIT` to `VK_ACCESS_HOST_READ_BIT` at the end, a fence on its own doesn't make the
+writes visible to the host.
+
+```c
+static void on_message(const char* pText, void* pUserData) {
+    fprintf(stderr, "shader abort: %s\n", pText);
+}
+
+// After the fence
+if (!shader_abort_soft_read_messages(pMapped, buffer_size, on_message, NULL)) {
+    // The buffer filled up and some aborts were dropped, maybe all of them: one with a message bigger than the
+    // whole buffer is only counted. So check this even when on_message wasn't called.
+}
+shader_abort_soft_reset(pMapped);  // only right when no GPU work that uses the buffer is still running
+```
+
+What an abort does after the rewrite:
+
+* Its message is added to the buffer as a `[size, payload]` pair, the same format as `pMessageData`. Every abort is
+  kept until the buffer is full, then the rest are dropped and `shader_abort_soft_read_messages()` returns `false`.
+* The invocation returns. An abort in a function called from `main` returns all the way out, so nothing after the abort
+  runs with bad values. The one exception is a call in a loop's continue construct (a `for` loop's increment, a
+  `do-while`'s condition) in a loop with a `continue` statement: a return isn't allowed there, so the rest of the
+  continue construct runs (with a zero for what the call returned), and the invocation returns at the start of the next
+  iteration or right after the loop. Without a `continue` statement the call is moved out of the continue construct and
+  returns right away. It doesn't carry on like `debugPrintfEXT`: glslang and Slang treat an abort as never returning and remove
+  the code after it, so returning is the only behavior that matches the shader as written (details in a comment above
+  `emit_abort()` in `shader_abort_soft.c`).
+
+The patched shader can need these features:
+
+| Feature | When |
+|---|---|
+| `bufferDeviceAddress` | always |
+
+Not `vertexPipelineStoresAndAtomics` or `fragmentStoresAndAtomics`, even for an abort in a vertex or fragment shader:
+the message is written through a `PhysicalStorageBuffer` pointer, and those features are about storage buffer, image
+and texel buffer variables (VUIDs 06340 / 06341). The message is written as an array of `uint`s, so it needs no 8/16-bit storage features and no `scalarBlockLayout`,
+whatever the message holds. The shader still needs the features it already declared (`shaderInt8` for glslang's
+strings, `shaderInt16`, `shaderFloat16`, ...). It needs nothing from `VK_KHR_shader_abort`,
+`VK_KHR_shader_constant_data` or `VK_KHR_device_fault`, and not `shaderInt64`.
+
+Things to know:
+
+* The buffer address is baked into the SPIR-V. Keep the buffer alive as long as anything made from the patched shader.
+  If the buffer gets another address in the next run, the patched SPIR-V changes too, and a pipeline cache saved from
+  the last run misses. (In testing, RADV gave the buffer the same address every run, lavapipe a new one each time.)
+* An invocation that aborts never gets to a `barrier()` after the abort. A real abort ends every invocation, this
+  doesn't.
+* A vertex shader that aborts returns without writing the rest of its outputs, `gl_Position` included, so they are
+  undefined and its primitive can end up anywhere. A fragment shader that aborts is discarded.
+* With the Vulkan memory model the atomics are `QueueFamily` scope, so two queue families aborting into the same buffer
+  at the same time can lose messages.
+* Compile GLSL with the glslang from Vulkan SDK 1.4.370.0 or newer. The one in SDK 1.4.357 leaves `ArrayStride` off
+  its strings and puts vector arguments at the wrong offsets (fixed in glslang `57623d72`), so its shaders are not
+  valid after the rewrite.
+* Compile Slang with `-capability spvAbort`, or slangc warns that it added it to the profile.
+
+---
+
+# Frames in flight
+
+For soft abort and [shader_printf](printf/README.md), which work the same way here.
+
+The buffer's address is baked into the patched shaders, so every frame writes to the same buffer. With more than one
+frame in flight, reading and resetting it from the host races with the next frame, which can already be running: its
+messages get read as this frame's, or wiped by the reset before they are read. With 2 frames in flight, a test lost the
+messages of 12% to 46% of its 200 frames that way (lavapipe and RADV), and reported up to 88% in the wrong frame.
+
+Instead, end each frame's command buffer by copying the buffer into a host visible buffer of that frame's own, and
+emptying it for the next frame:
+
+```c
+// barrier(src stage, src access, dst stage, dst access) is one VkMemoryBarrier2 in vkCmdPipelineBarrier2()
+// readback[frame] is host visible, buffer_size bytes, with VK_BUFFER_USAGE_TRANSFER_DST_BIT
+
+// The last thing in the frame's command buffer
+barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+VkBufferCopy region = {0, 0, buffer_size};
+vkCmdCopyBuffer(cb, buffer, readback[frame], 1, &region);
+barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+vkCmdFillBuffer(cb, buffer, 0, SHADER_ABORT_SOFT_HEADER_SIZE, 0);
+barrier(VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);
+
+// After waiting for that frame's fence
+shader_abort_soft_read_messages(readback_mapped[frame], buffer_size, on_message, NULL);
+```
+
+The buffer itself then needs `VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT` as well, and doesn't
+have to be host visible: empty it once with `vkCmdFillBuffer()` before the first frame. A shader_printf buffer is copied
+and emptied the same way (`SHADER_PRINTF_HEADER_SIZE` bytes), next to it, in the same barriers. This is clean under
+`VK_LAYER_KHRONOS_validation`'s synchronization validation.
 
 ---
 
