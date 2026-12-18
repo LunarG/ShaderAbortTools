@@ -92,7 +92,7 @@ static void print_messages(VkDevice device, Sample sample, uint64_t max_message_
         size_t repeats = 0;
         while (shader_abort_next_message(abort_info.pMessageData, abort_info.messageDataSize, &offset, &message)) {
             count++;
-            if (message.size == previous.size && memcmp(message.pPayload, previous.pPayload, message.size) == 0) {
+            if (message.size == previous.size && memcmp(message.pPayload, previous.pPayload, (size_t)message.size) == 0) {
                 repeats++;
                 continue;
             }

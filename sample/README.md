@@ -65,5 +65,5 @@ After changing a shader, rebuild the `.spv` files. From the `sample/shaders` dir
 glslang -V --target-env vulkan1.2 -I../.. samples.comp -o samples_glsl.spv
 
 # Slang
-slangc samples.slang -I ../.. -target spirv -profile spirv_1_5 -entry main -stage compute -o samples_slang.spv
+slangc samples.slang -I ../.. -target spirv -profile spirv_1_5 -capability spvAbort -entry main -stage compute -o samples_slang.spv
 ```

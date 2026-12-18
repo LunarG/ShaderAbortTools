@@ -16,7 +16,20 @@ message layout is easy to get subtly wrong, and these files are tested against w
 | Strip or reflect a `.spv` file from the command line | `sample/strip.c`, `sample/reflect.c` (`./strip shader.spv`, `./reflect shader.spv`) |
 | A complete, working example of the whole flow | `sample/sample.c` |
 
-Facts, checked against the Vulkan headers (SDK 1.4.357.1), glslang and Slang 2026.21:
+Each `.c` file is its own translation unit (they share internal names): keep them out of a unity / jumbo build.
+
+**The tools assume valid Vulkan and valid SPIR-V.** The input module passes `spirv-val` for the Vulkan environment it is
+used with, and the API is called the way its header says (no NULL where a pointer is needed). Checking that is the job of
+SPIRV-Tools and the Validation Layers, not of these files. When changing them:
+
+* Don't add checks that only catch invalid input: a SPIR-V magic or header check (`is_spirv()`), instruction word counts
+  that are 0 or run past the end, operands missing from an instruction, `<id>`s past the bound, loops of types, or
+  instructions outside where the SPIR-V logical layout puts them.
+* Do handle what valid SPIR-V can hold that a tool doesn't support, and a type or value made by an instruction the file
+  doesn't look up.
+* Data the device wrote (`pMessageData`) is still bounds checked when read.
+
+Facts, checked against the Vulkan headers (SDK 1.4.357.1 and 1.4.370.0), glslang and Slang (2026.21 and 2026.23.1):
 
 * **Device extensions:** `VK_KHR_shader_abort` requires `VK_KHR_shader_constant_data` and `VK_KHR_device_fault`. Enable
   all three.
@@ -55,6 +68,8 @@ Facts, checked against the Vulkan headers (SDK 1.4.357.1), glslang and Slang 202
   * When the messages of many invocations add up to more than 64 KiB, `messageDataSize` counts the ones that didn't
     fit, and the driver copies memory from past the end of its buffer. The extra bytes are zeros or garbage, and zeros
     read as a run of empty messages (a 0 size is a valid, empty message, so the parser can't skip them).
+* **Compilers:** glslang from SDK 1.4.370.0 or newer (the SDK 1.4.357 one lays out abort strings and vector arguments
+  wrongly). slangc warns that it upgraded the profile unless it is given `-capability spvAbort`.
 * **The driver does not format anything.** The payload layout and the common decoder mistakes are in the "Implementation details" section below.
 * **SPIR-V:**
   * Opcodes: `OpAbortKHR` (5121) is a block terminator taking a Message Type and a Message.
@@ -82,9 +97,7 @@ Moved here from the README. Read this before changing a file, or when you need t
 * The output buffer must not overlap the input, stripping in place is not supported.
 * `has_shader_abort()` only looks at the `OpCapability` instructions at the top of the module, so it is cheap. It
   checks for `AbortKHR`.
-* `strip_abort_extensions()` returns `0` on success and non-zero on a malformed module (an instruction with a length
-  of 0). A module with nothing to strip is just copied.
-* The input is expected to be valid SPIR-V, it is not fully validated.
+* `strip_abort_extensions()` returns `0`. A module with nothing to strip is just copied.
 
 What it changes:
 
@@ -125,6 +138,8 @@ checked against the real SPIR-V layouts by the tests.
 * The arguments start after the null terminator, rounded up to 4 bytes: `(strlen(format) + 1 + 3) & ~3`.
 * Each argument is aligned to its own size, relative to the start of the payload. There can be 4 bytes of padding
   between a 32-bit and a 64-bit argument, 16-bit and 8-bit arguments are packed tightly, and a `vec3` is 12 bytes.
+* A buffer reference (glslang's `%p`) is the 64-bit address. A struct argument (glslang takes them, its own test
+  passes them with an empty format string, as data) is aligned to its largest member, and its end isn't padded.
 * A `float` argument is 32-bit, promote it to `double` before handing it to `printf`.
 * Never pass the shader's format string straight to `printf`. It comes from the device, so a `%s` or a mismatched
   specifier is undefined behavior.
@@ -143,6 +158,12 @@ rebuilt, which keeps odd ones well defined: width and precision are capped at 10
 (where C leaves it undefined). One thing to watch for: `%u` followed directly by `l` is the `debugPrintf` 64-bit `%ul`,
 so `"%ulimit"` reads a 64-bit value and prints `imit` after it.
 
+It only sees the format string, so it reads each specifier's value at the next offset aligned to that value's own
+size. A struct argument whose first member is smaller than its largest one (`struct { uint a; uint64_t b; }`) is read
+from the wrong place when what comes before it doesn't end on the struct's alignment: `a` is read from the padding in
+front of the struct. Put the largest member first, pass the members as separate arguments, or read the payload with
+the offsets from `shader_abort_reflect`. Scalars, vectors, matrices, arrays and buffer references are read right.
+
 Nothing in the library allocates, except `shader_abort_for_each_message()` which only does when a message is longer
 than 512 bytes. There is no global state, so everything is thread-safe as long as each thread has its own data.
 
@@ -152,7 +173,9 @@ than 512 bytes. There is no global state, so everything is thread-safe as long a
   from `VK_KHR_device_fault` is laid out.
 * Sizes are in bytes, the same as `VkShaderModuleCreateInfo`. Nothing points into `pCode`, so it can be freed right
   after.
-* The module is assumed to be valid SPIR-V. It only returns `NULL` when out of memory.
+* It only returns `NULL` when out of memory.
+* Each struct's size is only worked out once, so a struct of N structs of N structs doesn't take N to the power of
+  the depth.
 * With glslang and Slang, member 0 is always the format string. glslang stores it as an array of 8-bit ints decorated
   `UTFEncodedKHR`, Slang as an undecorated array of 32-bit uints, and both pad it to 4 bytes. `pFormat` is set when
   member 0 is a constant integer array that is either `UTFEncodedKHR`, or holds printable text up to a null
@@ -161,8 +184,12 @@ than 512 bytes. There is no global state, so everything is thread-safe as long a
   is `MatrixStride` times its columns (or rows, if `RowMajor`), and a struct ends where its last member ends.
   `MatrixStride` and `RowMajor` are read from the struct member that holds the matrix.
 * Nested structs are `KIND_STRUCT` (walk `type_id` for their members) and arrays of non-scalars are `KIND_ARRAY` with
-  `element_type_id` set. Only types that can't be in a payload (bool, pointers) are `KIND_OTHER`, with `size` 0.
-* `shaders/reflect_layouts.spvasm` in the tests repo covers the layouts glslang and Slang don't generate.
+  `element_type_id` set. A `PhysicalStorageBuffer` pointer (a buffer reference, which glslang puts in the message for
+  `%p`) is its address: `KIND_SCALAR`, `UINT`, 64 bits. Only types that can't be in a payload (bool, a logical
+  pointer) are `KIND_OTHER`, with `size` 0.
+* A size that can't be worked out is 0, which is also the size of an empty struct (`KIND_STRUCT`). A size of 4 GiB or
+  more can't be worked out either.
+* `spirv/shaders/reflect_layouts.spvasm` in the tests repo (ShaderAbortToolsTest) covers the layouts glslang and Slang don't generate, and `layout/` there checks them.
 * Spec constant array lengths use their default value.
 
 ### `shader_abort.glsl` / `shader_abort.slang`
@@ -176,8 +203,9 @@ than 512 bytes. There is no global state, so everything is thread-safe as long a
 
 * The shaders are compiled for Vulkan 1.2 (SPIR-V 1.5), the version `sample.c` asks for. The three extensions only
   need Vulkan 1.1. glslang makes SPIR-V 1.6 with `--target-env vulkan1.3`, which needs a Vulkan 1.3 instance and device.
-* The checked-in `.spv` were made with glslang `e2e8c812` (built from source, it needs the vector argument layout fix
-  from `57623d72`) and Slang 2026.21, using the commands in `sample/README.md` ("Changing the shaders").
+* The checked-in `.spv` were made with the commands in `sample/README.md` ("Changing the shaders"): the GLSL ones with
+  glslang `e2e8c812` (built from source), which gives the same SPIR-V as the glslang in SDK 1.4.370.0, and
+  `samples_slang.spv` with Slang 2026.23.1 (SDK 1.4.370.0).
 * The `large` sample was not run to the end: the Mesa build tried (`6384fd60378`) crashes in `radv_GetDeviceFaultDebugInfoKHR`, which copies `messageDataSize` bytes without looking at the buffer size, so the `VK_INCOMPLETE` path is untested. The other samples, with both shaders, have been run on RADV (Mesa 27.0.0-devel, AMD Radeon 780M) with no errors from
   `VK_LAYER_KHRONOS_validation` (Vulkan SDK 1.4.357.1). RADV reports every abort, so `multiple` prints all 4 messages.
 * `util.h` has the command line, `.spv` loading and device selection. `sample.c` has the dispatch and message reading.

@@ -6,6 +6,7 @@
 
 // From spirv.h
 enum {
+    kHeaderWords = 5,
     kOpExtension = 10,
     kOpCapability = 17,
     kOpConstantNull = 46,
@@ -39,14 +40,11 @@ static size_t decoration_operand_offset(uint32_t opcode) {
 // Returns true if |id| is the Result <id> of an OpSpecConstantDataKHR. Those get turned into plain
 // OpConstantNull, so a SpecId decoration pointing at them would no longer be legal.
 static bool is_spec_constant_data_id(const uint32_t* spirv, size_t word_count, uint32_t id) {
-    size_t offset = 5;  // skip the SPIR-V header
+    size_t offset = kHeaderWords;
     while (offset < word_count) {
         uint32_t opcode = spirv[offset] & 0xFFFF;
         uint32_t length = spirv[offset] >> 16;
-        if (length == 0 || length > word_count - offset) {
-            return false;
-        }
-        if (opcode == kOpSpecConstantDataKHR && length >= 3 && spirv[offset + 2] == id) {
+        if (opcode == kOpSpecConstantDataKHR && spirv[offset + 2] == id) {
             return true;
         }
         offset += length;
@@ -56,21 +54,19 @@ static bool is_spec_constant_data_id(const uint32_t* spirv, size_t word_count, u
 
 bool has_shader_abort(const uint32_t* pCode, size_t codeSize) {
     // Only loop through the capabilities at the very start of the file
-    size_t word_count = codeSize / 4;
-    size_t in_offset = 5;
+    const size_t word_count = codeSize / 4;
+    size_t in_offset = kHeaderWords;
     while (in_offset < word_count) {
         uint32_t instruction = pCode[in_offset];
         uint32_t opcode = instruction & 0xFFFF;
         uint32_t length = instruction >> 16;
 
-        if (opcode == kOpCapability) {
-            uint32_t capability = pCode[in_offset + 1];
-            if (capability == kCapabilityAbortKHR) {
-                return true;
-            }
-        } else {
-            // Capabilities are always first, nothing can be before
+        // Capabilities are always first, nothing can be before
+        if (opcode != kOpCapability) {
             break;
+        }
+        if (pCode[in_offset + 1] == kCapabilityAbortKHR) {
+            return true;
         }
         in_offset += length;
     }
@@ -82,80 +78,46 @@ int strip_abort_extensions(const uint32_t* pCode, size_t codeSize, uint32_t* out
     // classic "pass in as bytes" but need as dword count
     const size_t word_count = codeSize / 4;
 
-    // Copy SPIR-V header
-    for (size_t i = 0; i < 5; ++i) {
-        out_pCode[i] = pCode[i];
-    }
-
-    size_t in_offset = 5;
-    size_t out_offset = 5;
+    memcpy(out_pCode, pCode, kHeaderWords * sizeof(uint32_t));
+    size_t in_offset = kHeaderWords;
+    size_t out_offset = kHeaderWords;
 
     while (in_offset < word_count) {
-        uint32_t instruction = pCode[in_offset];
-        uint32_t opcode = instruction & 0xFFFF;
-        uint32_t length = instruction >> 16;
+        const uint32_t* pInst = &pCode[in_offset];
+        const uint32_t opcode = pInst[0] & 0xFFFF;
+        const uint32_t length = pInst[0] >> 16;
 
-        if (length == 0) {
-            return -1;
-        }
+        in_offset += length;
 
-        bool remove_inst = false;
-        bool make_null = false;
-        bool make_unreachable = false;
         const size_t decoration_offset = decoration_operand_offset(opcode);
-
-        // now strip the Capabilities, Extensions, Decorations and the Opcodes
+        bool remove_inst = false;
         if (opcode == kOpCapability) {
-            uint32_t capability = pCode[in_offset + 1];
-            if (capability == kCapabilityAbortKHR || capability == kCapabilityConstantDataKHR) {
-                remove_inst = true;
-            }
+            remove_inst = pInst[1] == kCapabilityAbortKHR || pInst[1] == kCapabilityConstantDataKHR;
         } else if (opcode == kOpExtension) {
-            const char* extension_name = (const char*)(&pCode[in_offset + 1]);
-            if (strcmp(extension_name, "SPV_KHR_abort") == 0 || strcmp(extension_name, "SPV_KHR_constant_data") == 0) {
-                remove_inst = true;
-            }
-        } else if (decoration_offset != 0 && length > decoration_offset) {
-            uint32_t decoration = pCode[in_offset + decoration_offset];
-            if (decoration == kDecorationUTFEncodedKHR) {
-                remove_inst = true;
-            } else if (opcode == kOpDecorate && decoration == kDecorationSpecId &&
-                       is_spec_constant_data_id(pCode, word_count, pCode[in_offset + 1])) {
-                // OpSpecConstantDataKHR becomes OpConstantNull below, and SpecId is only legal on spec constants
-                remove_inst = true;
-            }
-        } else if (opcode == kOpAbortKHR) {
-            make_unreachable = true;
-        } else if (opcode == kOpConstantDataKHR || opcode == kOpSpecConstantDataKHR) {
-            make_null = true;
+            const char* pName = (const char*)(pInst + 1);
+            remove_inst = strcmp(pName, "SPV_KHR_abort") == 0 || strcmp(pName, "SPV_KHR_constant_data") == 0;
+        } else if (decoration_offset != 0) {
+            // SpecId is only legal on a spec constant, and OpSpecConstantDataKHR becomes OpConstantNull below
+            const uint32_t decoration = pInst[decoration_offset];
+            remove_inst = decoration == kDecorationUTFEncodedKHR || (opcode == kOpDecorate && decoration == kDecorationSpecId &&
+                                                                     is_spec_constant_data_id(pCode, word_count, pInst[1]));
         }
 
         if (remove_inst) {
-            // to remove, simply just skip over it
-        } else if (make_unreachable) {
-            // Replace the termination instruction with OpUnreachable so the basic block remains valid
-            out_pCode[out_offset] = (1 << 16) | kOpUnreachable;
-            out_offset += 1;
-        } else if (make_null) {
-            // For something like
-            // %a = OpConstantDataKHR %type 012341234 11111111
-            // %b = OpCompositeConstruct %abortMessage %a
-            //
-            // we just replace it with
-            // %a = OpConstantNull %type
-            out_pCode[out_offset] = (3 << 16) | kOpConstantNull;
-            out_pCode[out_offset + 1] = pCode[in_offset + 1];  // Keep original Result Type <id>
-            out_pCode[out_offset + 2] = pCode[in_offset + 2];  // Keep original Result <id>
-            out_offset += 3;
+            continue;
+        }
+        if (opcode == kOpAbortKHR) {
+            // OpUnreachable is a block terminator too, so the block stays valid
+            out_pCode[out_offset++] = (1 << 16) | kOpUnreachable;
+        } else if (opcode == kOpConstantDataKHR || opcode == kOpSpecConstantDataKHR) {
+            // Same Result Type and Result <id>, without the data
+            out_pCode[out_offset++] = (3 << 16) | kOpConstantNull;
+            out_pCode[out_offset++] = pInst[1];
+            out_pCode[out_offset++] = pInst[2];
         } else {
-            // normal case, copy the whole instruction
-            for (size_t i = 0; i < length; ++i) {
-                out_pCode[out_offset + i] = pCode[in_offset + i];
-            }
+            memcpy(&out_pCode[out_offset], pInst, length * sizeof(uint32_t));
             out_offset += length;
         }
-
-        in_offset += length;
     }
 
     *out_codeSize = out_offset * 4;

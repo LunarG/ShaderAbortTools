@@ -12,10 +12,10 @@ extern "C" {
 #endif
 
 typedef enum ShaderAbortReflectKind {
-    SHADER_ABORT_REFLECT_KIND_SCALAR = 0,
+    SHADER_ABORT_REFLECT_KIND_SCALAR = 0,  // a PhysicalStorageBuffer pointer (buffer reference) is a 64-bit UINT
     SHADER_ABORT_REFLECT_KIND_VECTOR = 1,
     SHADER_ABORT_REFLECT_KIND_ARRAY = 2,  // the format string is an array of 8- or 32-bit integers
-    SHADER_ABORT_REFLECT_KIND_OTHER = 3,  // a type that can't be in a payload (bool, pointer ...), size is 0
+    SHADER_ABORT_REFLECT_KIND_OTHER = 3,  // a type that can't be in a payload (bool, a logical pointer ...), size is 0
     SHADER_ABORT_REFLECT_KIND_MATRIX = 4,
     SHADER_ABORT_REFLECT_KIND_STRUCT = 5,  // a nested struct, walk type_id for its members
 } ShaderAbortReflectKind;
@@ -50,22 +50,25 @@ typedef struct ShaderAbortReflectAbort {
     uint32_t message_id;          // OpAbortKHR's Message <id>
     // The format string (null-terminated): the first member, if it is a constant integer array holding text.
     // NULL if there isn't one, e.g. the message is data with no string
-    const char* pFormat;
+    char* pFormat;
     uint32_t payload_size;  // bytes the payload of this abort is, 0 if any member's size isn't known
     uint32_t member_count;
-    const ShaderAbortReflectMember* pMembers;  // if the Message Type isn't a struct, there is a single member
+    ShaderAbortReflectMember* pMembers;  // if the Message Type isn't a struct, there is a single member
 } ShaderAbortReflectAbort;
 
 typedef struct ShaderAbortReflection {
     uint32_t abort_count;
-    const ShaderAbortReflectAbort* pAborts;  // in the order they are in the module
+    ShaderAbortReflectAbort* pAborts;  // in the order they are in the module
 } ShaderAbortReflection;
 
 /**
+ * Assumes a valid SPIR-V module, nothing is validated.
+ *
  * @param pCode The SPIR-V (same as VkShaderModuleCreateInfo::pCode)
  * @param codeSize Size of the SPIR-V in bytes (same as VkShaderModuleCreateInfo::codeSize)
  * @return The reflection (abort_count is 0 if the module has no aborts), or NULL if out of memory.
- *         Free it with shader_abort_reflect_destroy(). It does not point into pCode.
+ *         Free it with shader_abort_reflect_destroy().
+ *         It does not point into pCode.
  */
 ShaderAbortReflection* shader_abort_reflect_create(const uint32_t* pCode, size_t codeSize);
 
@@ -74,7 +77,7 @@ void shader_abort_reflect_destroy(ShaderAbortReflection* pReflection);
 /**
  * Reference printer: will print out all the aborts in the shader
  *
- * @return 0, or non-zero if out of memory
+ * @return 0, or non-zero if shader_abort_reflect_create() returned NULL
  */
 int shader_abort_reflect_print(const uint32_t* pCode, size_t codeSize);
 
