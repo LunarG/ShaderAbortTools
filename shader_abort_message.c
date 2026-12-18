@@ -102,13 +102,11 @@ static bool read_scalar(MessageArgReader* pReader, uint64_t size, uint64_t* pBit
 }
 
 static int64_t sign_extend(uint64_t bits, uint64_t size) {
-    if (size == sizeof(int64_t)) {
-        int64_t value;
-        memcpy(&value, &bits, sizeof(value));
-        return value;
-    }
     const uint64_t sign_bit = 1ull << (size * 8 - 1);
-    return (bits & sign_bit) ? (int64_t)bits - (int64_t)(sign_bit << 1) : (int64_t)bits;
+    const uint64_t extended = (bits ^ sign_bit) - sign_bit;  // wraps to the two's complement of a negative value
+    int64_t value;
+    memcpy(&value, &extended, sizeof(value));
+    return value;
 }
 
 // IEEE 754 half to float, without needing <math.h>
@@ -211,8 +209,9 @@ static const char* parse_specifier(const char* p, MessageSpecifier* pSpec) {
 // Builds the snprintf() format for |pSpec|.
 // Width and precision are passed as "*" arguments, so the shader's own text never goes into the format
 // and only flags that are well defined for the conversion are kept.
-static void make_printf_format(const MessageSpecifier* pSpec, const char* pLengthModifier, char conversion, char* pOut,
-                               size_t outSize) {
+static void make_printf_format(const MessageSpecifier* pSpec, char* pOut, size_t outSize) {
+    const char conversion = pSpec->conversion;
+    const char* pLengthModifier = strchr("eEfFgGaA", conversion) != NULL ? "" : "ll";
     char flags[sizeof(pSpec->flags)] = {0};
     size_t count = 0;
     for (const char* f = pSpec->flags; *f != '\0'; ++f) {
@@ -249,6 +248,7 @@ static bool format_scalar(const MessageSpecifier* pSpec, MessageArgReader* pRead
 
     const char conversion = pSpec->conversion;
     char format[24];
+    make_printf_format(pSpec, format, sizeof(format));
     char text[512];
     int length = 0;
 
@@ -266,15 +266,12 @@ static bool format_scalar(const MessageSpecifier* pSpec, MessageArgReader* pRead
         } else {
             value = (double)half_to_float((uint16_t)bits);  // "%hf", there is no 8-bit float
         }
-        make_printf_format(pSpec, "", conversion, format, sizeof(format));
         length = snprintf(text, sizeof(text), format, pSpec->width, pSpec->precision, value);
     } else if (conversion == 'd' || conversion == 'i') {
         const int64_t value = sign_extend(bits, pSpec->size);
-        make_printf_format(pSpec, "ll", 'd', format, sizeof(format));
         length = snprintf(text, sizeof(text), format, pSpec->width, pSpec->precision, (long long)value);
     } else {
         // u, x, X, o. A smaller value was zero-extended, so printing it as 64-bit gives the same text.
-        make_printf_format(pSpec, "ll", conversion, format, sizeof(format));
         length = snprintf(text, sizeof(text), format, pSpec->width, pSpec->precision, (unsigned long long)bits);
     }
 
@@ -303,8 +300,8 @@ static const char* format_specifier(const char* pFormat, MessageArgReader* pRead
     MessageSpecifier spec;
     const char* pEnd = parse_specifier(pFormat, &spec);
 
-    const bool is_float = spec.conversion != '\0' && strchr("eEfFgGaA", spec.conversion) != NULL;
-    if (spec.conversion == '\0' || strchr(kConversions, spec.conversion) == NULL || (is_float && spec.size == 1)) {
+    if (spec.conversion == '\0' || strchr(kConversions, spec.conversion) == NULL ||
+        (spec.size == 1 && strchr("eEfFgGaA", spec.conversion) != NULL)) {
         // Not something we know how to read (there is no 8-bit float), print it as it was written (including the '%')
         writer_append(pWriter, pFormat - 1, (size_t)(pEnd - (pFormat - 1)));
         return pEnd;
@@ -330,32 +327,20 @@ size_t shader_abort_format_message(const ShaderAbortMessage* pMessage, char* pOu
 
     if (pMessage != NULL && pMessage->pPayload != NULL) {
         const char* pFormat = (const char*)pMessage->pPayload;
-
-        // Find the end of the format string, without ever looking outside the payload
-        size_t format_length = 0;
-        while (format_length < pMessage->size && pFormat[format_length] != '\0') {
-            format_length++;
-        }
-
-        if (format_length == pMessage->size) {
+        const char* pEnd = (const char*)memchr(pFormat, '\0', (size_t)pMessage->size);
+        if (pEnd == NULL) {
             // No null terminator, so this isn't a format string and there is no way to know where arguments would
             // start. Print the bytes as they are.
-            writer_append(&writer, pFormat, format_length);
+            writer_append(&writer, pFormat, (size_t)pMessage->size);
         } else {
             // The arguments start after the string, padded to 4 bytes
-            MessageArgReader reader = {pMessage->pPayload, pMessage->size, align_up(format_length + 1, 4)};
-
-            const char* pEnd = pFormat + format_length;
+            MessageArgReader reader = {pMessage->pPayload, pMessage->size, align_up((uint64_t)(pEnd - pFormat) + 1, 4)};
             const char* p = pFormat;
-            while (p < pEnd) {
-                const char* pPercent = (const char*)memchr(p, '%', (size_t)(pEnd - p));
-                if (pPercent == NULL) {
-                    writer_append(&writer, p, (size_t)(pEnd - p));
-                    break;
-                }
+            for (const char* pPercent = strchr(p, '%'); pPercent != NULL; pPercent = strchr(p, '%')) {
                 writer_append(&writer, p, (size_t)(pPercent - p));
                 p = format_specifier(pPercent + 1, &reader, &writer);
             }
+            writer_append(&writer, p, (size_t)(pEnd - p));
         }
     }
 

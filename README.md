@@ -44,11 +44,11 @@ if (need_strip) {
     // The output is never bigger than the input, so codeSize is always enough
     pStripped = (uint32_t*)malloc(module_ci.codeSize);
     size_t stripped_size = 0;
-    int result = pStripped ? strip_abort_extensions(module_ci.pCode, module_ci.codeSize, pStripped, &stripped_size) : -1;
-    if (result == 0) {
+    if (pStripped != NULL) {
+        strip_abort_extensions(module_ci.pCode, module_ci.codeSize, pStripped, &stripped_size);
         module_ci.pCode = pStripped;
         module_ci.codeSize = stripped_size;
-    }  // else out of memory, or the module is malformed
+    }
 }
 
 vkCreateShaderModule(device, &module_ci, NULL, &shader_module);
@@ -218,6 +218,7 @@ SHADER_ASSERT(a < b, "a (%u) must be less than b (%u)", a, b);  // Slang's SHADE
   it.
 * GLSL has one macro per argument count (`SHADER_ASSERT_1` ... `_4`), Slang's takes any number.
 * Add the folder with them to the include path (`glslang -I...`, `slangc -I ...`).
+* A message doesn't say which shader it came from, so put the shader's name in your own messages where that matters (`"cull: ..."`).
 
 ---
 
@@ -242,7 +243,7 @@ precision work, so `%6.2f`, `%-8u` and `%05x` do what you expect.
 | `%hd` `%hu` `%hx` ... | `int16_t` / `uint16_t` | |
 | `%hf` `%he` `%hg` ... | `float16_t` / `half` | not standard C, there is no 16-bit float there |
 | `%hhd` `%hhu` `%hhx` ... | `int8_t` / `uint8_t` | |
-| `%p` | 64-bit value | printed as `0x...` hex |
+| `%p` | 64-bit value, or a buffer reference (`GL_EXT_buffer_reference`) | printed as `0x...` hex |
 | `%v2f` `%v3u` `%v4d` ... | vector of 2 to 4 | each component is printed with the specifier, separated by `, `. `%v3f` gives `1.000000, 2.000000, 3.000000`. Sizes go after the count: `%v3hf` for an `f16vec3` |
 | `%%` | | a literal `%` |
 
@@ -254,3 +255,7 @@ printed in place of them.
 no compiler checks it. `%u` with a `float` prints garbage, and `%d` with an `int16_t` reads 4 bytes where there were 2,
 so every argument after it is wrong too. glslang and Slang pack 16-bit and 8-bit arguments tightly (each aligned to its
 own size), just like the 32-bit and 64-bit ones.
+
+**A struct argument is aligned to its largest member**, which the format string can't say. `struct { uint a; uint64_t
+b; }` can start 4 bytes later than `%u` expects, and then both values are wrong. Put the largest member first, or pass
+the members as separate arguments. (`shader_abort_reflect` has every member's real offset.)
