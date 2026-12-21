@@ -20,9 +20,9 @@ can ship it.
 ```c
 #include "shader_printf.h"
 
-// 1. A buffer for the messages, made with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, and host visible so it can be
-//    read without a copy. Empty it once before it is first used. With more than one frame in flight, see
-//    "Frames in flight" in ../README.md instead.
+// 1. A buffer for the messages, made with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, its memory allocated with
+//    VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT and host visible so it can be read without a copy. Empty it once before it
+//    is first used. With more than one frame in flight, see "Frames in flight" in ../README.md instead.
 shader_printf_reset(pMapped);
 VkDeviceAddress address = vkGetBufferDeviceAddress(device, &address_info);
 
@@ -87,7 +87,9 @@ static void on_message(const char* pText, void* pUserData) {
 * **Nothing is added to the message**, like the invocation ID or the shader stage. Print `gl_GlobalInvocationID` (or
   whatever tells you where it came from) yourself. This is the same as the Validation Layers with `printf_verbose` off.
 * **Fragment shader helper invocations print nothing**, because their stores have no effect. Same as the Validation
-  Layers.
+  Layers. The AMD proprietary Windows driver 23.20.60.05 doesn't drop them: a helper invocation that passes the
+  printf's condition writes a copy of its message over the first messages in the buffer, and the ones after it are
+  lost. Put `!gl_HelperInvocation` in the condition of a fragment shader's printf there.
 * A shader that isn't patched still runs: the driver ignores `NonSemantic.DebugPrintf` (with
   `VK_KHR_shader_non_semantic_info`, core in Vulkan 1.3). So the printfs can stay in the shaders, and the app patches only
   when it wants the messages.
@@ -220,4 +222,8 @@ run in Python: 60 programs pass on RADV.
 27.0.0-devel `4fee582ed1`) its printfs print the same text as VVL's Debug Printf, every frame gets its own messages, and
 patching on 16 threads at once gives the same bytes as on one, under TSan.
 
-Not tested: MSVC.
+Also run on Windows 11, built with MSVC 2022 and clang (Vulkan SDK 1.4.370.0), on NVIDIA 621.73 (RTX 4060 Laptop) and
+the AMD proprietary driver 23.20.60.05 (Radeon 780M): the runtime cases with `VVL=1` print the same as VVL's Debug
+Printf, and `control_flow/` and `demo/` (built with MSVC, under ASan) pass. What fails there fails with VVL's Debug
+Printf or with no tool too (driver compiler bugs), apart from the AMD helper invocation store above. The patched module
+is the same, byte for byte, built with MSVC (`/O2`, `/Od`, as C++) or with clang.

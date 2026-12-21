@@ -250,6 +250,8 @@ Things to know:
   its strings and puts vector arguments at the wrong offsets (fixed in glslang `57623d72`), so its shaders are not
   valid after the rewrite.
 * Compile Slang with `-capability spvAbort`, or slangc warns that it added it to the profile.
+* With [shader_printf](printf/README.md) as well: run one patch on the output of the other (either order gives the
+  same messages), each with its own buffer.
 
 ---
 
@@ -389,6 +391,10 @@ precision work, so `%6.2f`, `%-8u` and `%05x` do what you expect.
 | `%p` | 64-bit value, or a buffer reference (`GL_EXT_buffer_reference`) | printed as `0x...` hex |
 | `%v2f` `%v3u` `%v4d` ... | vector of 2 to 4 | each component is printed with the specifier, separated by `, `. `%v3f` gives `1.000000, 2.000000, 3.000000`. Sizes go after the count: `%v3hf` for an `f16vec3` |
 | `%%` | | a literal `%` |
+
+The text of each value comes from the host's C library (`snprintf`), so a few specifiers look different on Windows
+than on Linux: `%a` with no precision prints all 13 hex digits (`0x1.8000000000000p+0`, glibc prints `0x1.8p+0`), and
+a NaN can print as `-nan(ind)`. VVL's Debug Printf prints the same as `shader_printf` on each platform.
 
 Things that are **not** supported: `%s`, `%c`, `*` width, matrices. A `bool` is passed as a 32-bit `uint`, so use `%u`. A specifier it doesn't
 understand is printed as it was written. If the shader sent fewer arguments than the string asks for, `<missing arg>` is

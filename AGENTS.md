@@ -72,6 +72,11 @@ Facts, checked against the Vulkan headers (SDK 1.4.357.1 and 1.4.370.0), glslang
   * When the messages of many invocations add up to more than 64 KiB, `messageDataSize` counts the ones that didn't
     fit, and the driver copies memory from past the end of its buffer. The extra bytes are zeros or garbage, and zeros
     read as a run of empty messages (a 0 size is a valid, empty message, so the parser can't skip them).
+* **Known AMD Windows driver issue** (AMD proprietary 23.20.60.05 (LLPC), Radeon 780M, not re-checked on newer
+  drivers): a fragment shader helper invocation's store through a `PhysicalStorageBuffer` pointer is not dropped, and
+  its atomic doesn't reserve anything. A `debugPrintfEXT` in a fragment shader patched by `shader_printf` can then write
+  a second copy of its message at offset 0, over the first messages, and the reader stops there. Adding
+  `!gl_HelperInvocation` to the condition around the printf avoids it. Not seen with soft abort.
 * **Soft abort and shader_printf with frames in flight:** the buffer address is baked into the patched SPIR-V, so every
   frame writes the same buffer. Reading and resetting it from the host races with the frame still running. At the end
   of each frame's command buffer, copy it into that frame's own host visible buffer, then `vkCmdFillBuffer` its 8 byte
@@ -249,7 +254,8 @@ the SDK 1.4.370.0 compilers, 2 and 3 frames in flight, debug info and `spirv-opt
 abort in the frame it happened on lavapipe and RADV (Mesa 27.0.0-devel `4fee582ed1`), with sync validation clean. One
 of them reports a buffer reference, which matches the address `shader_printf` prints for it, also on the mock ICD.
 Buffer references alone, in arrays and in structs are checked by value by the runtime suite (`glsl_pointer`) on
-lavapipe, RADV and the mock ICD. The output is the same built with GCC or Clang. It has not been built with MSVC.
+lavapipe, RADV and the mock ICD. The output is the same built with GCC or Clang, and on Windows with MSVC 2022
+(`/O2`, `/Od`, and as C++) and clang: byte for byte, for soft and `shader_printf`, on 122 modules.
 
 Also run on RADV (Mesa 27.0.0-devel `4fee582ed1`, AMD Radeon 780M) and lavapipe (same Mesa): the runtime suite (except
 the barrier cases, which are undefined behavior), and `control_flow/` in the tests repo. That one generates programs with
@@ -258,6 +264,12 @@ in Python to know which invocations must stop where, and checks the results of e
 Each program is compiled by glslang, glslang `-gVS`, `spirv-opt -O` and `-Os` (which put calls in loop headers and
 continue constructs), and Slang. 60 programs, all 5 builds, pass on RADV. The code before the `do-while` fix
 failed 19 of them.
+
+On Windows 11 (MSVC 2022 and clang, Vulkan SDK 1.4.370.0), with NVIDIA 621.73 (RTX 4060 Laptop) and the AMD
+proprietary driver 23.20.60.05 (Radeon 780M, no `VK_KHR_shader_abort`): the runtime suite (except the barrier cases),
+the samples, `demo/` (built with MSVC, under ASan) and `control_flow/` (60 programs) pass. What is left fails with no
+tool too (a compiler crash on NVIDIA, wrong values from AMD's compiler), apart from the AMD helper invocation store
+under "Known AMD Windows driver issue". They are written up in `vendors/` in the tests repo.
 
 ### `shader_abort_message`
 
